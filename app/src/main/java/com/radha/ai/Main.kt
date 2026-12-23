@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -650,7 +651,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         sv.addView(box)
 
         box.addView(TextView(this).apply {
-            text = "OpenAI API Key"
+            text = "OpenAI API Key (फोनवर एकदाच सेव्ह होते)"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
         })
@@ -661,6 +662,56 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             setSingleLine()
         }
         box.addView(et)
+
+        val keyStatus = TextView(this).apply {
+            text = if (key().isBlank()) "अजून Key टाकलेली नाही." else "Key सेव्ह आहे. 'तपासा' वर क्लिक करून खात्री करा."
+            textSize = 12f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        box.addView(keyStatus)
+
+        val keyBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val pasteBtn = Button(this).apply {
+            text = "📋 Paste Key"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+                if (!clip.isNullOrBlank()) {
+                    et.setText(clip)
+                    keyStatus.text = "Key पेस्ट झाली! आता 'तपासा' किंवा 'सेव्ह करा' दाबा."
+                } else {
+                    keyStatus.text = "क्लिपबोर्डवर काहीही सापडले नाही."
+                }
+            }
+        }
+        val testBtn = Button(this).apply {
+            text = "✓ Key तपासा"
+            setOnClickListener {
+                val k = et.text.toString().trim()
+                if (k.isBlank()) {
+                    keyStatus.text = "आधी Key पेस्ट करा."
+                    return@setOnClickListener
+                }
+                keyStatus.text = "तपासत आहे…"
+                Thread {
+                    val err = OpenAiClient.verifyKey(k)
+                    ui.post {
+                        if (isFinishing || isDestroyed) return@post
+                        keyStatus.text = if (err == null) {
+                            "✓ Key चालू आहे! आता 'सेव्ह करा' दाबा."
+                        } else {
+                            "✗ Key एरर: $err"
+                        }
+                    }
+                }.start()
+            }
+        }
+        keyBtnRow.addView(pasteBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        keyBtnRow.addView(testBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(keyBtnRow)
 
         box.addView(TextView(this).apply {
             text = "\nAI मॉडल निवडा"

@@ -61,6 +61,31 @@ object OpenAiClient {
         }
     }
 
+    fun verifyKey(key: String): String? {
+        val c = URL("https://api.openai.com/v1/models").openConnection() as HttpURLConnection
+        return try {
+            c.requestMethod = "GET"
+            c.connectTimeout = 12000
+            c.readTimeout = 12000
+            c.setRequestProperty("Authorization", "Bearer $key")
+            val code = c.responseCode
+            if (code in 200..299) null
+            else {
+                val text = c.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                val msg = try {
+                    JSONObject(text).getJSONObject("error").getString("message")
+                } catch (_: Exception) {
+                    "HTTP $code"
+                }
+                msg.take(120)
+            }
+        } catch (e: Exception) {
+            e.message ?: "Network error"
+        } finally {
+            c.disconnect()
+        }
+    }
+
     private fun post(key: String, body: JSONObject): JSONObject {
         val c = URL("https://api.openai.com/v1/chat/completions").openConnection() as HttpURLConnection
         try {
