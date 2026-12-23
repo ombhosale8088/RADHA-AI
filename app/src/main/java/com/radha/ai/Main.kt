@@ -19,6 +19,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.BatteryManager
@@ -180,24 +181,29 @@ object Ai {
 
     private fun post(key: String, body: JSONObject): JSONObject {
         val c = URL("https://api.openai.com/v1/chat/completions").openConnection() as HttpURLConnection
-        c.requestMethod = "POST"
-        c.connectTimeout = 20000
-        c.readTimeout = 60000
-        c.setRequestProperty("Authorization", "Bearer $key")
-        c.setRequestProperty("Content-Type", "application/json")
-        c.doOutput = true
-        c.outputStream.use { it.write(body.toString().toByteArray()) }
-        val code = c.responseCode
-        val text = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
-        if (code !in 200..299) {
-            val msg = try {
-                JSONObject(text).getJSONObject("error").getString("message")
-            } catch (e: Exception) {
-                text.take(150)
+        try {
+            c.requestMethod = "POST"
+            c.connectTimeout = 20000
+            c.readTimeout = 60000
+            c.setRequestProperty("Authorization", "Bearer $key")
+            c.setRequestProperty("Content-Type", "application/json")
+            c.doOutput = true
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                val msg = try {
+                    JSONObject(text).getJSONObject("error").getString("message")
+                } catch (e: Exception) {
+                    text.take(150).ifBlank { "Empty error response" }
+                }
+                throw Exception("HTTP $code: $msg")
             }
-            throw Exception("HTTP $code: $msg")
+            return JSONObject(text)
+        } finally {
+            c.disconnect()
         }
-        return JSONObject(text)
     }
 
     fun chat(key: String, lang: String, text: String, exec: (String, JSONObject) -> String): String {
@@ -362,6 +368,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        ui.removeCallbacksAndMessages(null)
         recognizer?.destroy()
         tts?.shutdown()
         super.onDestroy()
@@ -392,7 +399,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         relisten = again
         busy = true
         if (!ttsReady) { finishSpeak(); return }
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "radha")
+        val r = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "radha")
+        if (r == null || r == TextToSpeech.ERROR) {
+            relisten = false
+            finishSpeak()
+        }
     }
 
     private fun finishSpeak() {
@@ -516,12 +527,17 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 val q = a.optString("name_or_number")
                 val num = findNumber(q) ?: return "No number found for $q (check contacts permission)"
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     AlertDialog.Builder(this).setTitle("Call $q?").setMessage(num)
                         .setPositiveButton("Call") { _, _ ->
                             val uri = Uri.parse("tel:" + Uri.encode(num))
-                            if (checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED)
-                                go(Intent(Intent.ACTION_CALL, uri))
-                            else go(Intent(Intent.ACTION_DIAL, uri))
+                            try {
+                                if (checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED)
+                                    go(Intent(Intent.ACTION_CALL, uri))
+                                else go(Intent(Intent.ACTION_DIAL, uri))
+                            } catch (e: Exception) {
+                                status.text = "Unable to place call: ${e.message}"
+                            }
                         }
                         .setNegativeButton("Cancel", null).show()
                 }
@@ -556,17 +572,22 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 return "Opened Google search"
             }
             "flashlight" -> {
-                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                    runOnUiThread {
-                        requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
-                    }
-                    return "Camera permission is required for the flashlight. Please grant it, then ask again."
-                }
                 val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                val cameraId = cm.cameraIdList.firstOrNull()
-                    ?: return "No camera/flashlight is available on this device"
-                cm.setTorchMode(cameraId, a.optBoolean("on", true))
-                return "Flashlight set to ${a.optBoolean("on", true)}"
+                val cameraId = cm.cameraIdList.firstOrNull { id ->
+                    cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                } ?: return "No camera/flashlight is available on this device"
+                val on = a.optBoolean("on", true)
+                return try {
+                    cm.setTorchMode(cameraId, on)
+                    "Flashlight set to $on"
+                } catch (e: SecurityException) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
+                        }
+                    }
+                    "Camera permission is required for the flashlight on this device. Please grant it, then ask again."
+                }
             }
             "battery_status" -> {
                 val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
@@ -605,7 +626,13 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         })
         box.addView(Button(this).apply {
             text = "Set as default assistant (power button)"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                } catch (e: Exception) {
+                    status.text = "Assistant settings are not available on this device"
+                }
+            }
         })
         AlertDialog.Builder(this).setTitle("RADHA AI Settings").setView(box)
             .setPositiveButton("Save") { _, _ ->
