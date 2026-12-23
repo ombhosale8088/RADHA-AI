@@ -19,15 +19,11 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
 import android.net.Uri
-import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.AlarmClock
-import android.provider.ContactsContract
 import android.provider.Settings
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
@@ -44,15 +40,16 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.animation.LinearInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 
 // ---------------------------------------------------------------- ORB
@@ -74,6 +71,7 @@ class OrbView(c: Context) : View(c) {
         avatarPaint.shader = avatarShader
         invalidate()
     }
+
     private val anim = ValueAnimator.ofFloat(0f, 360f).apply {
         duration = 5000
         repeatCount = ValueAnimator.INFINITE
@@ -125,26 +123,26 @@ class OrbView(c: Context) : View(c) {
         // rotating arcs
         val speed = if (state == 2) 4f else 1f
         p.strokeCap = Paint.Cap.ROUND
-        p.strokeWidth = 8f
+        p.strokeWidth = 7f
         p.color = Color.WHITE
         val r1 = r * 0.74f
         rect.set(cx - r1, cy - r1, cx + r1, cy + r1)
         cv.drawArc(rect, t * speed, 90f, false, p)
         p.color = accent
-        p.strokeWidth = 6f
+        p.strokeWidth = 5f
         val r2 = r * 0.84f
         rect.set(cx - r2, cy - r2, cx + r2, cy + r2)
         cv.drawArc(rect, -t * speed * 1.4f, 70f, false, p)
         cv.drawArc(rect, -t * speed * 1.4f + 180f, 40f, false, p)
 
-        // avatar (or text label if the image is missing)
+        // avatar (or text label if image missing)
         val av = avatar
-        if (av != null) {
+        if (av != null && av.width > 0 && av.height > 0) {
             val inner = core * 0.94f
-            val s = (inner * 2f) / av.width
+            val scale = maxOf((inner * 2f) / av.width, (inner * 2f) / av.height)
             avatarMatrix.reset()
-            avatarMatrix.setScale(s, s)
-            avatarMatrix.postTranslate(cx - inner, cy - inner)
+            avatarMatrix.setScale(scale, scale)
+            avatarMatrix.postTranslate(cx - (av.width * scale) / 2f, cy - (av.height * scale) / 2f)
             avatarShader?.setLocalMatrix(avatarMatrix)
             cv.drawCircle(cx, cy, inner, avatarPaint)
         } else {
@@ -158,108 +156,25 @@ class OrbView(c: Context) : View(c) {
     }
 }
 
-// ---------------------------------------------------------------- AI
-
-object Ai {
-    private const val MODEL = "gpt-4o-mini"
-    private val history = JSONArray()
-
-    private val tools by lazy {
-        JSONArray(
-            """[
-{"type":"function","function":{"name":"open_app","description":"Open an installed app by name","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
-{"type":"function","function":{"name":"call_contact","description":"Prepare a phone call to a contact name or number. The user confirms on screen.","parameters":{"type":"object","properties":{"name_or_number":{"type":"string"}},"required":["name_or_number"]}}},
-{"type":"function","function":{"name":"whatsapp_message","description":"Open a WhatsApp chat with a contact and a drafted message. The user must press send.","parameters":{"type":"object","properties":{"contact":{"type":"string"},"message":{"type":"string"}},"required":["contact","message"]}}},
-{"type":"function","function":{"name":"set_alarm","description":"Set an alarm","parameters":{"type":"object","properties":{"hour":{"type":"integer"},"minute":{"type":"integer"},"label":{"type":"string"}},"required":["hour","minute"]}}},
-{"type":"function","function":{"name":"open_url","description":"Open a website","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
-{"type":"function","function":{"name":"web_search","description":"Search Google in the browser","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},
-{"type":"function","function":{"name":"flashlight","description":"Turn the flashlight on or off","parameters":{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"]}}},
-{"type":"function","function":{"name":"battery_status","description":"Get the battery percentage","parameters":{"type":"object","properties":{}}}}
-]"""
-        )
-    }
-
-    private fun post(key: String, body: JSONObject): JSONObject {
-        val c = URL("https://api.openai.com/v1/chat/completions").openConnection() as HttpURLConnection
-        try {
-            c.requestMethod = "POST"
-            c.connectTimeout = 20000
-            c.readTimeout = 60000
-            c.setRequestProperty("Authorization", "Bearer $key")
-            c.setRequestProperty("Content-Type", "application/json")
-            c.doOutput = true
-            c.outputStream.use { it.write(body.toString().toByteArray()) }
-            val code = c.responseCode
-            val stream = if (code in 200..299) c.inputStream else c.errorStream
-            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) {
-                val msg = try {
-                    JSONObject(text).getJSONObject("error").getString("message")
-                } catch (e: Exception) {
-                    text.take(150).ifBlank { "Empty error response" }
-                }
-                throw Exception("HTTP $code: $msg")
-            }
-            return JSONObject(text)
-        } finally {
-            c.disconnect()
-        }
-    }
-
-    fun chat(key: String, lang: String, text: String, exec: (String, JSONObject) -> String): String {
-        val sys = JSONObject().put("role", "system").put(
-            "content",
-            "You are RADHA AI, a fast, warm and intelligent female personal voice assistant on the user's " +
-                "Android phone, like a helpful human assistant. Reply in $lang. Keep spoken replies to 1-3 " +
-                "short sentences, no markdown, no emojis. Use the tools to act on the phone when asked. " +
-                "Calls and WhatsApp messages are only prepared; the user confirms on screen, so never say " +
-                "they were completed. Never claim an action succeeded unless the tool result says so. " +
-                "Current time: ${java.util.Date()}."
-        )
-        val msgs = JSONArray()
-        msgs.put(sys)
-        for (i in 0 until history.length()) msgs.put(history.get(i))
-        msgs.put(JSONObject().put("role", "user").put("content", text))
-
-        var reply = ""
-        for (round in 0 until 4) {
-            val body = JSONObject().put("model", MODEL).put("messages", msgs).put("tools", tools)
-            val msg = post(key, body).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
-            msgs.put(msg)
-            val calls = msg.optJSONArray("tool_calls")
-            if (calls == null || calls.length() == 0) {
-                reply = if (msg.isNull("content")) "" else msg.getString("content")
-                break
-            }
-            for (i in 0 until calls.length()) {
-                val call = calls.getJSONObject(i)
-                val f = call.getJSONObject("function")
-                val args = try { JSONObject(f.getString("arguments")) } catch (e: Exception) { JSONObject() }
-                val result = try { exec(f.getString("name"), args) } catch (e: Exception) { "Failed: ${e.message}" }
-                msgs.put(
-                    JSONObject().put("role", "tool").put("tool_call_id", call.getString("id")).put("content", result)
-                )
-            }
-        }
-        history.put(JSONObject().put("role", "user").put("content", text))
-        history.put(JSONObject().put("role", "assistant").put("content", reply))
-        while (history.length() > 12) history.remove(0)
-        return reply
-    }
-}
-
 // ---------------------------------------------------------------- ACTIVITY
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private lateinit var orb: OrbView
     private lateinit var status: TextView
-    private lateinit var reply: TextView
+    private lateinit var chatScroll: ScrollView
+    private lateinit var chatContainer: LinearLayout
+    private lateinit var wakeChip: TextView
+    private lateinit var inputBox: EditText
+    private lateinit var controller: DeviceController
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
     private val ui = Handler(Looper.getMainLooper())
     private var busy = false
     private var relisten = false
+    private var pendingCommand: String? = null
+
     private val prefs by lazy { getSharedPreferences("radha", MODE_PRIVATE) }
     private val langs = arrayOf("en-IN" to "English", "mr-IN" to "मराठी", "hi-IN" to "हिन्दी")
 
@@ -267,26 +182,82 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     private fun key() = prefs.getString("key", "") ?: ""
-    private fun langIdx() = prefs.getInt("lang", 0).coerceIn(0, langs.size - 1)
+    private fun model() = prefs.getString("model", OpenAiClient.DEFAULT_MODEL) ?: OpenAiClient.DEFAULT_MODEL
+    private fun wakeEnabled() = prefs.getBoolean("wake_enabled", false)
+    private fun langIdx() = prefs.getInt("lang", 1).coerceIn(0, langs.size - 1) // default Marathi
     private fun langTag() = langs[langIdx()].first
     private fun langName() = langs[langIdx()].second
 
-    private fun chip(txt: String, click: (TextView) -> Unit): TextView = TextView(this).apply {
-        text = txt
-        setTextColor(Color.WHITE)
-        textSize = 15f
-        gravity = Gravity.CENTER
-        setPadding(dp(18), dp(12), dp(18), dp(12))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(24).toFloat()
-            setColor(Color.parseColor("#14204A"))
-            setStroke(dp(1), Color.parseColor("#3B82F6"))
+    private fun chip(txt: String, bgHex: String = "#14204A", borderHex: String = "#3B82F6", click: (TextView) -> Unit): TextView =
+        TextView(this).apply {
+            text = txt
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor(bgHex))
+                setStroke(dp(1), Color.parseColor(borderHex))
+            }
+            setOnClickListener { click(this) }
         }
-        setOnClickListener { click(this) }
+
+    private fun updateWakeChip() {
+        val on = wakeEnabled()
+        wakeChip.text = if (on) "हे राधा: ON" else "हे राधा: OFF"
+        wakeChip.background = GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(Color.parseColor(if (on) "#064E3B" else "#14204A"))
+            setStroke(dp(1), Color.parseColor(if (on) "#34D399" else "#3B82F6"))
+        }
+    }
+
+    private fun addBubble(text: String, isUser: Boolean, isBadge: Boolean = false) {
+        val tv = TextView(this).apply {
+            this.text = text
+            textSize = if (isBadge) 12f else 15f
+            setTextColor(
+                when {
+                    isBadge -> Color.parseColor("#A7F3D0")
+                    isUser -> Color.WHITE
+                    else -> Color.parseColor("#E5E7EB")
+                }
+            )
+            setPadding(dp(if (isBadge) 10 else 14), dp(if (isBadge) 5 else 9), dp(if (isBadge) 10 else 14), dp(if (isBadge) 5 else 9))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(if (isBadge) 12 else 16).toFloat()
+                setColor(
+                    Color.parseColor(
+                        when {
+                            isBadge -> "#064E3B"
+                            isUser -> "#1D4ED8"
+                            else -> "#111827"
+                        }
+                    )
+                )
+                if (!isUser && !isBadge) setStroke(dp(1), Color.parseColor("#1E3A8A"))
+            }
+        }
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = if (isUser) Gravity.END else Gravity.START
+            topMargin = dp(if (isBadge) 3 else 7)
+            bottomMargin = dp(2)
+            if (isUser) leftMargin = dp(48) else rightMargin = dp(48)
+        }
+        chatContainer.addView(tv, lp)
+        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        controller = DeviceController(this) { msg ->
+            ui.post { status.text = msg }
+        }
+
         val bg = Color.parseColor("#05070F")
         window.statusBarColor = bg
         window.navigationBarColor = bg
@@ -295,63 +266,147 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(bg)
-            setPadding(dp(16), dp(36), dp(16), dp(20))
+            setPadding(dp(14), dp(28), dp(14), dp(14))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
             text = "RADHA AI"
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = 19f
             letterSpacing = 0.2f
             typeface = Typeface.DEFAULT_BOLD
         }
+        val modelBadge = TextView(this).apply {
+            text = "  • ${model()}"
+            setTextColor(Color.parseColor("#60A5FA"))
+            textSize = 12f
+        }
+        header.addView(title)
+        header.addView(modelBadge)
+
         orb = OrbView(this).apply { setOnClickListener { listen() } }
         try {
             val bytes = Base64.decode(Avatar.B64, Base64.DEFAULT)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { orb.setAvatar(it) }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
-        status = TextView(this).apply {
-            text = "Tap the orb and speak"
-            setTextColor(Color.parseColor("#7DD3FC"))
-            textSize = 15f
-            gravity = Gravity.CENTER
-        }
-        reply = TextView(this).apply {
-            setTextColor(Color.parseColor("#E5E7EB"))
-            textSize = 17f
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(12), dp(8), dp(12))
-        }
-        val sv = ScrollView(this).apply { addView(reply) }
 
+        status = TextView(this).apply {
+            text = "ऑर्बवर टॅप करा किंवा 'हे राधा' म्हणा"
+            setTextColor(Color.parseColor("#7DD3FC"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(6))
+        }
+
+        chatContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+        }
+        chatScroll = ScrollView(this).apply { addView(chatContainer) }
+        addBubble("नमस्कार! मी राधा. फोन कॉल, WhatsApp, SMS, अलार्म, टायमर, Maps, YouTube, व्हॉल्यूम, फ्लॅशलाइट, नोट्स — काहीही सांगा!", false)
+
+        // Text input bar
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        inputBox = EditText(this).apply {
+            hint = "इथे टाईप करा..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setSingleLine()
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(Color.parseColor("#0F172A"))
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    sendTypedText(); true
+                } else false
+            }
+        }
+        val sendBtn = chip("पाठवा", "#2563EB", "#60A5FA") { sendTypedText() }
+        inputRow.addView(inputBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(8)
+        })
+        inputRow.addView(sendBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // Quick controls row
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val talk = chip("🎤 Talk") { listen() }
+        val talk = chip("🎤 बोला") { listen() }
         val lang = chip(langName()) { v ->
             prefs.edit().putInt("lang", (langIdx() + 1) % langs.size).apply()
-            (v).text = langName()
+            v.text = langName()
             applyTtsLang()
         }
-        val set = chip("⚙ Settings") { showSettings() }
-        val lp = { LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(4), 0, dp(4), 0) } }
-        row.addView(talk, lp())
-        row.addView(lang, lp())
-        row.addView(set, lp())
+        wakeChip = chip("हे राधा") { toggleWakeMode() }
+        updateWakeChip()
+        val set = chip("⚙") { showSettings(modelBadge) }
 
-        root.addView(title)
-        root.addView(orb, LinearLayout.LayoutParams(dp(300), dp(300)).apply { topMargin = dp(24) })
+        val lp = { w: Float ->
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, w).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+        }
+        row.addView(talk, lp(1.1f))
+        row.addView(lang, lp(1.0f))
+        row.addView(wakeChip, lp(1.25f))
+        row.addView(set, lp(0.6f))
+
+        root.addView(header)
+        root.addView(orb, LinearLayout.LayoutParams(dp(205), dp(205)).apply { topMargin = dp(8) })
         root.addView(status)
-        root.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(chatScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(inputRow)
         root.addView(row)
         setContentView(root)
 
         tts = TextToSpeech(this, this)
 
-        if (key().isBlank()) showSettings()
+        if (key().isBlank()) showSettings(modelBadge)
         else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) askPerms()
+
         handleIntent(intent)
+    }
+
+    private fun sendTypedText() {
+        val txt = inputBox.text.toString().trim()
+        if (txt.isBlank()) return
+        inputBox.setText("")
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(inputBox.windowToken, 0)
+        handle(txt, speakReply = true, allowRelisten = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        RadhaWakeService.pause(this)
+        updateWakeChip()
+        pendingCommand?.let { cmd ->
+            pendingCommand = null
+            ui.postDelayed({ handle(cmd, speakReply = true, allowRelisten = false) }, 300)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (wakeEnabled() && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            if (RadhaWakeService.isRunning) RadhaWakeService.resume(this)
+            else try { RadhaWakeService.start(this) } catch (_: Exception) {}
+        }
     }
 
     override fun onNewIntent(i: Intent) {
@@ -362,8 +417,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun handleIntent(i: Intent?) {
         if (i == null) return
+        val cmd = i.getStringExtra(RadhaWakeService.EXTRA_COMMAND)
+        if (!cmd.isNullOrBlank()) {
+            i.removeExtra(RadhaWakeService.EXTRA_COMMAND)
+            pendingCommand = cmd
+            return
+        }
         if (i.getBooleanExtra("listen", false) || i.action == Intent.ACTION_ASSIST) {
-            ui.postDelayed({ listen() }, 700)
+            i.removeExtra("listen")
+            ui.postDelayed({ listen() }, 650)
         }
     }
 
@@ -374,15 +436,45 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
+    // ----- Wake word toggle
+    private fun toggleWakeMode() {
+        val enable = !wakeEnabled()
+        if (enable && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            askPerms()
+            status.text = "मायक्रोफोन परमिशन दिल्यावर पुन्हा चालू करा."
+            return
+        }
+        prefs.edit().putBoolean("wake_enabled", enable).apply()
+        if (enable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
+            }
+            try {
+                RadhaWakeService.start(this)
+                status.text = "'हे राधा' बॅकग्राउंडमध्ये तयार राहील."
+            } catch (e: Exception) {
+                prefs.edit().putBoolean("wake_enabled", false).apply()
+                status.text = "वेक सर्व्हिस सुरू झाली नाही: ${e.message}"
+            }
+        } else {
+            RadhaWakeService.stop(this)
+            status.text = "'हे राधा' वेक मोड बंद केला."
+        }
+        updateWakeChip()
+    }
+
     // ----- TTS
     override fun onInit(s: Int) {
         ttsReady = s == TextToSpeech.SUCCESS
         if (!ttsReady) return
         applyTtsLang()
-        tts?.setPitch(1.1f)
+        tts?.setPitch(1.08f)
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) { ui.post { orb.state = 3 } }
             override fun onDone(id: String?) { ui.post { finishSpeak() } }
+            @Deprecated("Deprecated in Java")
             override fun onError(id: String?) { ui.post { finishSpeak() } }
         })
     }
@@ -395,7 +487,6 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun speak(text: String, again: Boolean) {
-        reply.text = text
         relisten = again
         busy = true
         if (!ttsReady) { finishSpeak(); return }
@@ -409,7 +500,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun finishSpeak() {
         orb.state = 0
         busy = false
-        status.text = "Tap the orb and speak"
+        status.text = "ऑर्बवर टॅप करा किंवा 'हे राधा' म्हणा"
         if (relisten) { relisten = false; listen() }
     }
 
@@ -420,18 +511,19 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             askPerms(); return
         }
         if (key().isBlank()) {
-            status.text = "Please add your OpenAI API key first"
-            showSettings(); return
+            status.text = "कृपया आधी तुमची OpenAI API key जोडा."
+            showSettings(null); return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            status.text = "Speech recognition is not available on this phone"; return
+            status.text = "या फोनवर Speech Recognition उपलब्ध नाही."; return
         }
+        RadhaWakeService.pause(this)
         tts?.stop()
         recognizer?.destroy()
         val r = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(p: Bundle?) { status.text = "Listening…" }
+            override fun onReadyForSpeech(p: Bundle?) { status.text = "ऐकत आहे…" }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rms: Float) { orb.level = maxOf(orb.level, rms) }
             override fun onBufferReceived(b: ByteArray?) {}
@@ -439,21 +531,24 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             override fun onEvent(t: Int, p: Bundle?) {}
             override fun onPartialResults(p: Bundle?) {
                 val t = p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (!t.isNullOrBlank()) reply.text = t
+                if (!t.isNullOrBlank()) status.text = t
             }
             override fun onError(e: Int) {
                 orb.state = 0
                 status.text = when (e) {
                     SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                        "I didn't hear anything. Tap the orb to talk."
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing"
-                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network problem"
-                    else -> "Speech error ($e). Tap the orb to try again."
+                        "काही ऐकू आले नाही. पुन्हा टॅप करा."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "मायक्रोफोन परमिशन नाही."
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "इंटरनेट समस्या."
+                    else -> "स्पीच एरर ($e). पुन्हा प्रयत्न करा."
                 }
             }
             override fun onResults(res: Bundle?) {
                 val t = res?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (t.isNullOrBlank()) { orb.state = 0; status.text = "Tap the orb and speak" } else handle(t)
+                if (t.isNullOrBlank()) {
+                    orb.state = 0
+                    status.text = "ऑर्बवर टॅप करा किंवा 'हे राधा' म्हणा"
+                } else handle(t, speakReply = true, allowRelisten = true)
             }
         })
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -461,188 +556,199 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag())
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         orb.state = 1
-        status.text = "Listening…"
+        status.text = "ऐकत आहे…"
         r.startListening(i)
     }
 
-    private fun handle(text: String) {
-        val low = text.lowercase()
-        reply.text = text
-        if (low.contains("goodbye") || low.contains("good bye") || low == "stop" || low.contains("बाय")) {
-            speak("Goodbye.", false); return
+    private fun handle(text: String, speakReply: Boolean, allowRelisten: Boolean) {
+        val low = text.lowercase(Locale.getDefault())
+        addBubble(text, isUser = true)
+
+        if (low.contains("goodbye") || low.contains("good bye") || low == "stop" ||
+            low.contains("बाय") || low.contains("थांब")
+        ) {
+            val bye = if (langTag() == "mr-IN") "ठीक आहे, बाय!" else "Goodbye."
+            addBubble(bye, isUser = false)
+            if (speakReply) speak(bye, false)
+            return
         }
+
+        // Fast local offline command check (battery, torch, time, volume, home/back/screenshot)
+        val offline = controller.tryOfflineCommand(text)
+        if (offline != null) {
+            addBubble("⚡ Local: $offline", isUser = false, isBadge = true)
+            addBubble(offline, isUser = false)
+            if (speakReply) speak(offline, allowRelisten)
+            return
+        }
+
+        if (key().isBlank()) {
+            status.text = "कृपया आधी Settings मध्ये OpenAI API key टाका."
+            showSettings(null)
+            return
+        }
+
         busy = true
         orb.state = 2
-        status.text = "Thinking…"
+        status.text = "विचार करत आहे…"
         Thread {
-            var ans = ""
+            var res: AiResponse? = null
             var err: String? = null
             try {
-                ans = Ai.chat(key(), langName(), text) { n, a -> runTool(n, a) }
+                res = OpenAiClient.chat(key(), model(), langName(), text) { n, a ->
+                    controller.executeTool(n, a)
+                }
             } catch (e: Exception) {
                 err = e.message ?: "Unknown error"
             }
             ui.post {
-                if (err != null) speak("I could not get a reply. $err", false)
-                else speak(ans.ifBlank { "Okay." }, true)
+                if (isFinishing || isDestroyed) return@post
+                if (err != null) {
+                    val msg = "माफ करा, उत्तर मिळाले नाही: $err"
+                    addBubble(msg, isUser = false)
+                    if (speakReply) speak(msg, false) else finishSpeak()
+                } else {
+                    val r = res!!
+                    for (ev in r.toolEvents) {
+                        addBubble("✓ ${ev.name}: ${ev.summary}", isUser = false, isBadge = true)
+                    }
+                    val answer = r.reply.ifBlank { "झाले." }
+                    addBubble(answer, isUser = false)
+                    if (speakReply) speak(answer, allowRelisten) else finishSpeak()
+                }
             }
         }.start()
     }
 
-    // ----- Phone tools
-    private fun findNumber(q: String): String? {
-        if (q.count { it.isDigit() } >= 6) return q.filter { it.isDigit() || it == '+' }
-        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
-        contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-            arrayOf("%$q%"), null
-        )?.use { if (it.moveToFirst()) return it.getString(0) }
-        return null
-    }
-
-    private fun go(i: Intent) {
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startActivity(i)
-    }
-
-    private fun runTool(name: String, a: JSONObject): String {
-        when (name) {
-            "open_app" -> {
-                val q = a.optString("name")
-                val pm = packageManager
-                val apps = pm.queryIntentActivities(
-                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-                )
-                val m = apps.firstOrNull { it.loadLabel(pm).toString().equals(q, true) }
-                    ?: apps.firstOrNull { it.loadLabel(pm).toString().contains(q, true) }
-                    ?: return "No installed app found named $q"
-                val li = pm.getLaunchIntentForPackage(m.activityInfo.packageName)
-                    ?: return "Cannot launch $q"
-                go(li)
-                return "Opened ${m.loadLabel(pm)}"
-            }
-            "call_contact" -> {
-                val q = a.optString("name_or_number")
-                val num = findNumber(q) ?: return "No number found for $q (check contacts permission)"
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    AlertDialog.Builder(this).setTitle("Call $q?").setMessage(num)
-                        .setPositiveButton("Call") { _, _ ->
-                            val uri = Uri.parse("tel:" + Uri.encode(num))
-                            try {
-                                if (checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED)
-                                    go(Intent(Intent.ACTION_CALL, uri))
-                                else go(Intent(Intent.ACTION_DIAL, uri))
-                            } catch (e: Exception) {
-                                status.text = "Unable to place call: ${e.message}"
-                            }
-                        }
-                        .setNegativeButton("Cancel", null).show()
-                }
-                return "A confirmation dialog to call $q was shown. The call has not been made yet."
-            }
-            "whatsapp_message" -> {
-                val c = a.optString("contact")
-                var num = (findNumber(c) ?: return "No number found for $c").filter { it.isDigit() }
-                if (num.length == 10) num = "91$num"
-                val msg = a.optString("message")
-                go(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$num?text=" + Uri.encode(msg))))
-                return "WhatsApp chat opened with the message drafted. It is NOT sent until the user presses send."
-            }
-            "set_alarm" -> {
-                go(
-                    Intent(AlarmClock.ACTION_SET_ALARM)
-                        .putExtra(AlarmClock.EXTRA_HOUR, a.optInt("hour"))
-                        .putExtra(AlarmClock.EXTRA_MINUTES, a.optInt("minute"))
-                        .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "RADHA AI"))
-                        .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                )
-                return "Alarm request sent to the clock app"
-            }
-            "open_url" -> {
-                var u = a.optString("url")
-                if (!u.startsWith("http")) u = "https://$u"
-                go(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
-                return "Opened $u"
-            }
-            "web_search" -> {
-                go(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(a.optString("query")))))
-                return "Opened Google search"
-            }
-            "flashlight" -> {
-                val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                val cameraId = cm.cameraIdList.firstOrNull { id ->
-                    cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                } ?: return "No camera/flashlight is available on this device"
-                val on = a.optBoolean("on", true)
-                return try {
-                    cm.setTorchMode(cameraId, on)
-                    "Flashlight set to $on"
-                } catch (e: SecurityException) {
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
-                            requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
-                        }
-                    }
-                    "Camera permission is required for the flashlight on this device. Please grant it, then ask again."
-                }
-            }
-            "battery_status" -> {
-                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-                return "Battery is ${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)} percent"
-            }
-        }
-        return "Unknown tool $name"
-    }
-
-    // ----- Settings / permissions
+    // ----- Permissions & Settings
     private fun askPerms() {
-        requestPermissions(
-            arrayOf(
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.READ_CONTACTS,
-                Manifest.permission.CALL_PHONE
-            ), 1
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        requestPermissions(perms.toTypedArray(), 1)
     }
 
-    private fun showSettings() {
+    private fun safeOpenSettings(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            status.text = "ही सेटिंग या फोनवर उपलब्ध नाही."
+        }
+    }
+
+    private fun showSettings(modelBadge: TextView?) {
+        val sv = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(10), dp(20), 0)
+            setPadding(dp(20), dp(12), dp(20), dp(8))
         }
+        sv.addView(box)
+
+        box.addView(TextView(this).apply {
+            text = "OpenAI API Key"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+        })
         val et = EditText(this).apply {
-            hint = "OpenAI API key (sk-...)"
+            hint = "sk-..."
             setText(key())
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine()
         }
         box.addView(et)
+
+        box.addView(TextView(this).apply {
+            text = "\nAI मॉडल निवडा"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val rg = RadioGroup(this)
+        val rbMini = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "gpt-4o-mini (फास्ट व स्वस्त — शिफारस)"
+        }
+        val rb4o = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "gpt-4o (अधिक स्मार्ट)"
+        }
+        rg.addView(rbMini)
+        rg.addView(rb4o)
+        if (model() == "gpt-4o") rb4o.isChecked = true else rbMini.isChecked = true
+        box.addView(rg)
+
+        val wakeSwitch = Switch(this).apply {
+            text = "'हे राधा' सतत ऐका (Foreground)"
+            isChecked = wakeEnabled()
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        box.addView(wakeSwitch)
+
         box.addView(Button(this).apply {
-            text = "Grant permissions"
+            text = "1. सर्व परवानग्या द्या (Mic / Contacts / Call)"
             setOnClickListener { askPerms() }
         })
         box.addView(Button(this).apply {
-            text = "Set as default assistant (power button)"
+            text = "2. Default Assistant निवडा (Power button)"
+            setOnClickListener { safeOpenSettings(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+        })
+        val a11yStatus = if (RadhaAccessibilityService.isEnabled()) "ON" else "OFF"
+        box.addView(Button(this).apply {
+            text = "3. Accessibility सुरू करा ($a11yStatus — Home/Back/Lock/Screenshot)"
+            setOnClickListener { safeOpenSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        })
+        box.addView(Button(this).apply {
+            text = "4. Brightness परवानगी द्या"
             setOnClickListener {
-                try {
-                    startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
-                } catch (e: Exception) {
-                    status.text = "Assistant settings are not available on this device"
-                }
+                safeOpenSettings(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
             }
         })
-        AlertDialog.Builder(this).setTitle("RADHA AI Settings").setView(box)
-            .setPositiveButton("Save") { _, _ ->
-                prefs.edit().putString("key", et.text.toString().trim()).apply()
-            }.show()
+        box.addView(Button(this).apply {
+            text = "5. Silent / DND परवानगी द्या"
+            setOnClickListener { safeOpenSettings(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+        })
+        box.addView(Button(this).apply {
+            text = "चॅट इतिहास साफ करा"
+            setOnClickListener {
+                OpenAiClient.clearHistory()
+                chatContainer.removeAllViews()
+                addBubble("चॅट इतिहास साफ केला.", false)
+            }
+        })
+
+        AlertDialog.Builder(this)
+            .setTitle("RADHA AI सेटिंग्ज")
+            .setView(sv)
+            .setPositiveButton("सेव्ह करा") { _, _ ->
+                val newKey = et.text.toString().trim()
+                val newModel = if (rb4o.isChecked) "gpt-4o" else "gpt-4o-mini"
+                val wantWake = wakeSwitch.isChecked
+                prefs.edit()
+                    .putString("key", newKey)
+                    .putString("model", newModel)
+                    .putBoolean("wake_enabled", wantWake)
+                    .apply()
+                modelBadge?.text = "  • $newModel"
+                if (wantWake) {
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        try { RadhaWakeService.start(this) } catch (_: Exception) {}
+                    }
+                } else {
+                    RadhaWakeService.stop(this)
+                }
+                updateWakeChip()
+                status.text = "सेटिंग्ज सेव्ह झाल्या."
+            }
+            .setNegativeButton("रद्द करा", null)
+            .show()
     }
 }
 
 // ---------------------------------------------------------------- ASSISTANT SERVICES
-// These let Android list RADHA AI under supported assistant settings.
 
 class RadhaInteractionService : VoiceInteractionService()
 
@@ -654,7 +760,7 @@ class RadhaSession(ctx: Context) : VoiceInteractionSession(ctx) {
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         val i = Intent(context, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .putExtra("listen", true)
         context.startActivity(i)
         hide()
