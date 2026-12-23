@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RADHA AI</string>
+    <string name="accessibility_service_description">Lets RADHA AI run global actions you ask for, such as Home, Back, Recents, Notifications, Quick Settings, Lock Screen, and Screenshot. It does not read screen content.</string>
+</resources>
